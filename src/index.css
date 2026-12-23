@@ -1,0 +1,31 @@
+@import "tailwindcss";
+@import "leaflet/dist/leaflet.css";
+
+:root {
+  --native-safe-top: 0px;
+  --native-safe-bottom: 0px;
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--native-safe-top));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--native-safe-bottom));
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overscroll-behavior-y: contain;
+}
+
+.pt-safe {
+  padding-top: calc(var(--safe-top) + 12px);
+}
+
+.pb-safe {
+  padding-bottom: calc(var(--safe-bottom) + 10px);
+}
+
+.leaflet-container {
+  background: #0f172a;
+  font-family: inherit;
+}

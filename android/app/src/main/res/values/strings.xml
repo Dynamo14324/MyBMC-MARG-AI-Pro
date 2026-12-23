@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">MyBMC MARG AI Pro</string>
+    <string name="title_activity_main">MyBMC MARG AI Pro</string>
+    <string name="package_name">com.dynamo.mybmcmarg.pro</string>
+    <string name="custom_url_scheme">com.dynamo.mybmcmarg.pro</string>
+</resources>
