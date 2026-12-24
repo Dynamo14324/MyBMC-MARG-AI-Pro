@@ -56,6 +56,30 @@ export async function extractExifMetadata(blob: Blob): Promise<{
   }
 }
 
+/**
+ * Decodes and whole-frame constrains huge phone camera photos (12MP-48MP)
+ * down to <= 1280px longest side while preserving 100% of field of view.
+ */
+async function createBoundedFullFrameBitmap(blob: Blob, maxDim = 1280): Promise<ImageBitmap> {
+  const raw = await createImageBitmap(blob);
+  const longest = Math.max(raw.width, raw.height);
+  if (longest <= maxDim) return raw;
+  const scale = maxDim / longest;
+  const targetW = Math.max(1, Math.round(raw.width * scale));
+  const targetH = Math.max(1, Math.round(raw.height * scale));
+  try {
+    const scaled = await createImageBitmap(raw, {
+      resizeWidth: targetW,
+      resizeHeight: targetH,
+      resizeQuality: 'medium'
+    });
+    raw.close();
+    return scaled;
+  } catch {
+    return raw;
+  }
+}
+
 export async function analyzeImageInWorker(
   blob: Blob,
   runYolo: boolean,
@@ -69,7 +93,7 @@ export async function analyzeImageInWorker(
 }> {
   const [exif, bitmap] = await Promise.all([
     extractExifMetadata(blob),
-    createImageBitmap(blob)
+    createBoundedFullFrameBitmap(blob, 1280)
   ]);
 
   const worker = getWorker();
@@ -77,6 +101,7 @@ export async function analyzeImageInWorker(
 
   const workerResult = await new Promise<WorkerResponse>((resolve, reject) => {
     const timer = window.setTimeout(() => {
+      worker.removeEventListener('message', onMessage);
       reject(new Error('Vision worker timed out'));
     }, 25000);
 
@@ -88,7 +113,14 @@ export async function analyzeImageInWorker(
     };
     worker.addEventListener('message', onMessage);
     const req: WorkerRequest = { id, imageBitmap: bitmap, runYolo, confidenceThreshold };
-    worker.postMessage(req, [bitmap]);
+    try {
+      worker.postMessage(req, [bitmap]);
+    } catch (err) {
+      window.clearTimeout(timer);
+      worker.removeEventListener('message', onMessage);
+      bitmap.close();
+      reject(err);
+    }
   });
 
   const warnings: string[] = [];
@@ -138,12 +170,10 @@ export async function renderAnnotatedEvidenceImage(params: {
   sha256: string;
   applyPrivacyBlur: boolean;
 }): Promise<Blob> {
-  const bitmap = await createImageBitmap(params.sourceBlob);
+  const bitmap = await createBoundedFullFrameBitmap(params.sourceBlob, 1440);
   try {
-    const maxDim = 1440;
-    const scale = Math.min(1, maxDim / Math.max(bitmap.width, bitmap.height));
-    const w = Math.round(bitmap.width * scale);
-    const h = Math.round(bitmap.height * scale);
+    const w = bitmap.width;
+    const h = bitmap.height;
     const stripH = Math.max(76, Math.round(h * 0.1));
 
     const canvas = document.createElement('canvas');
@@ -153,14 +183,27 @@ export async function renderAnnotatedEvidenceImage(params: {
 
     ctx.drawImage(bitmap, 0, 0, w, h);
 
-    // Optional privacy blur on upper horizon / vehicle windshields & plate zones outside defect boxes
+    // Optional privacy blur on upper horizon band while preserving sharp evidence inside any detection box
     if (params.applyPrivacyBlur) {
-      const blurBandH = Math.round(h * 0.24);
+      const blurBandH = Math.round(h * 0.22);
       ctx.save();
-      ctx.filter = 'blur(8px)';
-      ctx.globalAlpha = 0.72;
-      ctx.drawImage(canvas, 0, 0, w, blurBandH, 0, 0, w, blurBandH);
+      if ('filter' in ctx) {
+        ctx.filter = 'blur(8px)';
+        ctx.globalAlpha = 0.78;
+        ctx.drawImage(bitmap, 0, 0, w, blurBandH, 0, 0, w, blurBandH);
+      }
       ctx.restore();
+
+      for (const box of params.boxes) {
+        const [ymin, xmin, ymax, xmax] = box.box2d;
+        const bx = Math.max(0, Math.round((xmin / 1000) * w));
+        const by = Math.max(0, Math.round((ymin / 1000) * h));
+        const bw = Math.min(w - bx, Math.max(12, Math.round(((xmax - xmin) / 1000) * w)));
+        const bh = Math.min(h - by, Math.max(12, Math.round(((ymax - ymin) / 1000) * h)));
+        if (by < blurBandH && bw > 0 && bh > 0) {
+          ctx.drawImage(bitmap, bx, by, bw, bh, bx, by, bw, bh);
+        }
+      }
     }
 
     // Draw full-frame preserved detection bounding boxes
@@ -233,7 +276,8 @@ export async function computeClosureVisualDiff(
   originalBlob: Blob,
   closureBlob: Blob,
   origLat: number | null,
-  origLon: number | null
+  origLon: number | null,
+  knownOriginalSha256?: string
 ): Promise<{
   closureSha256: string;
   closureCapturedAtIso?: string;
@@ -244,11 +288,12 @@ export async function computeClosureVisualDiff(
   exifMismatchWarning?: string;
   suspectFakeClosure: boolean;
 }> {
-  const [closureSha256, exif, b1, b2] = await Promise.all([
+  const [closureSha256, origHash, exif, b1, b2] = await Promise.all([
     sha256Hex(closureBlob),
+    knownOriginalSha256 ? Promise.resolve(knownOriginalSha256) : sha256Hex(originalBlob),
     extractExifMetadata(closureBlob),
-    createImageBitmap(originalBlob),
-    createImageBitmap(closureBlob)
+    createBoundedFullFrameBitmap(originalBlob, 256),
+    createBoundedFullFrameBitmap(closureBlob, 256)
   ]);
 
   let visualChangeScore = 0.5;
@@ -299,7 +344,7 @@ export async function computeClosureVisualDiff(
     exifMismatchWarning = 'Closure photo contains no EXIF GPS tag — verify landmarks against original evidence.';
   }
 
-  if (closureSha256 === (await sha256Hex(originalBlob))) {
+  if (closureSha256 === origHash) {
     suspectFakeClosure = true;
     exifMismatchWarning = 'Closure image hash is identical to original evidence photo (recycled photo).';
   }

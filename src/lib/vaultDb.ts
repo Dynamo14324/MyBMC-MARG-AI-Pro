@@ -139,3 +139,19 @@ export async function listImuEvents(): Promise<ImuBumpEvent[]> {
   const list = await db.getAll('imu_events');
   return list.sort((a, b) => b.timestampMs - a.timestampMs).slice(0, 100);
 }
+
+export async function clearImuEvents(): Promise<void> {
+  const db = await getDb();
+  await db.clear('imu_events');
+}
+
+export async function clearAllVaultData(): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction(['reports', 'blobs', 'imu_events'], 'readwrite');
+  await Promise.all([
+    tx.objectStore('reports').clear(),
+    tx.objectStore('blobs').clear(),
+    tx.objectStore('imu_events').clear(),
+    tx.done
+  ]);
+}

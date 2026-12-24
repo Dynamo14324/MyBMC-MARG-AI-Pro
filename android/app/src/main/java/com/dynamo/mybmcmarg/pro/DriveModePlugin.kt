@@ -24,20 +24,24 @@ import java.io.File
         Permission(
             strings = [Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION],
             alias = "location"
-        )
+        ),
+        Permission(strings = [Manifest.permission.POST_NOTIFICATIONS], alias = "notifications")
     ]
 )
 class DriveModePlugin : Plugin() {
-
-    private var pendingStartCall: PluginCall? = null
 
     @PluginMethod
     fun startDriveMode(call: PluginCall) {
         val camOk = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         val locOk = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
         if (!camOk || !locOk) {
-            pendingStartCall = call
             requestAllPermissions(call, "onDrivePermissionsResult")
+            return
+        }
+        val notifOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (!notifOk) {
+            requestPermissionForAlias("notifications", call, "onDrivePermissionsResult")
             return
         }
         launchService(call)

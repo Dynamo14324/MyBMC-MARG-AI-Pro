@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertOctagon,
+  AlertTriangle,
   Archive,
   CheckCircle2,
   ChevronDown,
@@ -20,6 +21,7 @@ import {
 } from 'lucide-react';
 import { MARG_CATEGORIES, getMargCategory } from '../data/margCategories';
 import { BMC_WARDS } from '../data/bmcWardsMeta';
+import { buildOfflineDraft } from '../lib/aiTriage';
 import { buildDisputeAndRtiText, buildEvidenceZip } from '../lib/evidencePack';
 import { computeClosureVisualDiff } from '../lib/imageForensics';
 import {
@@ -28,6 +30,7 @@ import {
   dispatchXEscalation,
   exportZipCrossPlatform
 } from '../lib/nativeBridge';
+import { matchProbableRoadTenders } from '../lib/tenderMatcher';
 import { getReportWithBlobs, saveReport, type ReportBlobs } from '../lib/vaultDb';
 import type { CivicReport } from '../types';
 
@@ -43,9 +46,13 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
   const [report, setReport] = useState<CivicReport | null>(null);
   const [blobs, setBlobs] = useState<ReportBlobs | null>(null);
   const [showAnnotated, setShowAnnotated] = useState(true);
+  const [draftLang, setDraftLang] = useState<'en' | 'mr'>('en');
   const [showEditFields, setShowEditFields] = useState(false);
   const [disputeReason, setDisputeReason] = useState('Defect still present on site — closed only on paper.');
   const [ticketInput, setTicketInput] = useState('');
+  const [compareMode, setCompareMode] = useState<'split' | 'slider'>('slider');
+  const [sliderPct, setSliderPct] = useState(50);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -95,6 +102,8 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
   const hoursLeft = Math.round(msLeft / 3600000);
   const isBreached = report.status !== 'verified_resolved' && msLeft <= 0;
 
+  const imageWarnings = report.quality.warnings.filter((w) => !w.startsWith('No EXIF GPS'));
+
   async function persist(next: CivicReport, nextBlobs: ReportBlobs = blobs!) {
     setReport(next);
     setBlobs(nextBlobs);
@@ -109,6 +118,45 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
       ...report!,
       submittedChannels: channels,
       status: nextStatus,
+      updatedAtIso: new Date().toISOString()
+    });
+  }
+
+  function applyMetadataOverride(patch: Partial<CivicReport>) {
+    const nextWard = patch.wardResolution ?? report!.wardResolution;
+    const nextCatId = patch.categoryId ?? report!.categoryId;
+    const nextLandmark = patch.landmark ?? report!.landmark;
+    const gpsText =
+      report!.lat != null && report!.lon != null
+        ? `${report!.lat.toFixed(6)}, ${report!.lon.toFixed(6)}`
+        : 'Manual / No GPS';
+
+    const rebuilt = buildOfflineDraft({
+      categoryId: nextCatId,
+      ward: nextWard,
+      landmark: nextLandmark,
+      gpsText,
+      userNotes: report!.userNotes,
+      yoloBoxes: report!.boxes,
+      imuPeakG: report!.imuPeakG
+    });
+    const nextSlaIso = new Date(
+      new Date(report!.capturedAtIso).getTime() + rebuilt.slaHours * 3600 * 1000
+    ).toISOString();
+    const tenders = matchProbableRoadTenders(nextWard.wardCode, nextLandmark, nextCatId);
+
+    persist({
+      ...report!,
+      ...patch,
+      issueType: rebuilt.issueType,
+      margLabel: rebuilt.margLabel,
+      department: rebuilt.department,
+      slaHours: rebuilt.slaHours,
+      slaDeadlineIso: nextSlaIso,
+      title: rebuilt.title,
+      draftReportEn: rebuilt.draftReportEn,
+      draftReportMr: rebuilt.draftReportMr,
+      tenderMatches: tenders,
       updatedAtIso: new Date().toISOString()
     });
   }
@@ -168,7 +216,8 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
         blobs!.originalBlob,
         file,
         report!.lat,
-        report!.lon
+        report!.lon,
+        report!.originalSha256
       );
       const { reopenDraft, rtiDraft } = buildDisputeAndRtiText(report!, disputeReason);
       const next: CivicReport = {
@@ -187,8 +236,10 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
       onToast(
         diff.suspectFakeClosure
           ? 'Forensic mismatch flagged! Re-open & RTI drafts ready.'
-          : 'Closure photo saved for side-by-side check.'
+          : 'Closure photo saved — inspect slider below.'
       );
+    } catch {
+      onToast('Could not read closure photo — please choose a valid JPEG/PNG.');
     } finally {
       setBusy(false);
     }
@@ -217,6 +268,8 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
     await persist(updated);
     onToast('Dispute re-open email drafted to Assistant Commissioner!');
   }
+
+  const activeDraftText = draftLang === 'mr' ? (report.draftReportMr || report.draftReportEn) : report.draftReportEn;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/90 backdrop-blur-md flex flex-col">
@@ -284,6 +337,17 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
             <span>Detections: <strong className="text-amber-300">{report.boxes.length}</strong></span>
           </div>
         </div>
+
+        {/* Quality Pre-Check Warning (only if blur/low-light/glare) */}
+        {imageWarnings.length > 0 && (
+          <div className="rounded-2xl bg-amber-950/40 border border-amber-700/50 p-3 flex items-start gap-2 text-xs text-amber-200">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <strong className="text-amber-300">Photo Quality Note ({report.quality.score}/100):</strong>{' '}
+              {imageWarnings[0]}
+            </div>
+          </div>
+        )}
 
         {/* Agency Jurisdiction Guardrail */}
         {report.wardResolution.agency !== 'BMC_WARD' && (
@@ -369,14 +433,30 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
           </div>
         )}
 
-        {/* Auto-Generated Draft + Optional Edit Accordion */}
+        {/* Auto-Generated Bilingual Draft + Optional Edit Accordion */}
         <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-2.5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-slate-200">Auto-Generated Legal Draft</span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-bold text-slate-200">Legal Draft</span>
+              <div className="flex rounded-lg bg-slate-950 p-0.5 border border-slate-800 text-[10px] font-bold">
+                <button
+                  onClick={() => setDraftLang('en')}
+                  className={`px-2 py-0.5 rounded-md ${draftLang === 'en' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
+                >
+                  EN
+                </button>
+                <button
+                  onClick={() => setDraftLang('mr')}
+                  className={`px-2 py-0.5 rounded-md ${draftLang === 'mr' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
+                >
+                  मराठी
+                </button>
+              </div>
+            </div>
             <button
               onClick={() => {
-                navigator.clipboard.writeText(report.draftReportEn);
-                onToast('Complaint text copied!');
+                navigator.clipboard.writeText(activeDraftText);
+                onToast(draftLang === 'mr' ? 'Marathi complaint copied!' : 'English complaint copied!');
               }}
               className="text-xs text-cyan-400 flex items-center gap-1"
             >
@@ -384,7 +464,7 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
             </button>
           </div>
           <pre className="text-xs text-slate-300 whitespace-pre-wrap font-sans bg-slate-950/70 rounded-xl p-3 border border-slate-800 leading-relaxed">
-            {report.draftReportEn}
+            {activeDraftText}
           </pre>
 
           <button
@@ -407,7 +487,10 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
                     className="flex-1 rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
                   />
                   <button
-                    onClick={() => persist({ ...report, margTicketId: ticketInput.trim() || undefined })}
+                    onClick={() => {
+                      persist({ ...report, margTicketId: ticketInput.trim() || undefined });
+                      onToast('Ticket ID saved');
+                    }}
                     className="rounded-xl bg-cyan-500 text-slate-950 px-3 text-xs font-bold"
                   >
                     Save ID
@@ -415,20 +498,10 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
                 </div>
               </div>
               <div>
-                <label className="text-[11px] text-slate-400 block mb-1">MARG Category</label>
+                <label className="text-[11px] text-slate-400 block mb-1">MARG Category (auto-updates draft &amp; SLA)</label>
                 <select
                   value={report.categoryId}
-                  onChange={(e) => {
-                    const c = getMargCategory(e.target.value);
-                    persist({
-                      ...report,
-                      categoryId: c.id,
-                      issueType: c.margLabel,
-                      margLabel: c.margLabel,
-                      department: c.department,
-                      slaHours: c.slaHours
-                    });
-                  }}
+                  onChange={(e) => applyMetadataOverride({ categoryId: e.target.value })}
                   className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
                 >
                   {MARG_CATEGORIES.map((c) => (
@@ -439,13 +512,12 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
                 </select>
               </div>
               <div>
-                <label className="text-[11px] text-slate-400 block mb-1">BMC Ward Override</label>
+                <label className="text-[11px] text-slate-400 block mb-1">BMC Ward Override (auto-updates AC &amp; draft)</label>
                 <select
                   value={report.wardCode}
                   onChange={(e) => {
                     const w = BMC_WARDS.find((x) => x.code === e.target.value)!;
-                    persist({
-                      ...report,
+                    applyMetadataOverride({
                       wardCode: w.code,
                       wardResolution: {
                         ...report.wardResolution,
@@ -473,7 +545,7 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
                 <label className="text-[11px] text-slate-400 block mb-1">Landmark</label>
                 <input
                   value={report.landmark}
-                  onChange={(e) => persist({ ...report, landmark: e.target.value })}
+                  onChange={(e) => applyMetadataOverride({ landmark: e.target.value })}
                   className="w-full rounded-xl bg-slate-950 border border-slate-700 px-3 py-2 text-xs text-white"
                 />
               </div>
@@ -485,7 +557,7 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
         <div className="rounded-2xl bg-slate-900 border border-slate-800 p-3.5 space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="text-xs font-bold uppercase tracking-wider text-rose-400 flex items-center gap-1.5">
-              <FileWarning className="w-4 h-4" /> Fake-Closure Forensics & RTI Pack
+              <FileWarning className="w-4 h-4" /> Fake-Closure Forensics &amp; RTI Pack
             </h3>
             <button
               onClick={() => persist({ ...report, status: 'verified_resolved', updatedAtIso: new Date().toISOString() })}
@@ -496,7 +568,7 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
           </div>
 
           <p className="text-xs text-slate-400">
-            Did BMC mark this &ldquo;Closed&rdquo; without fixing it? Upload their closure photo to verify GPS EXIF distance & hash match.
+            Did BMC mark this &ldquo;Closed&rdquo; without fixing it? Upload their closure photo to verify GPS EXIF distance &amp; hash match.
           </p>
 
           <label className="flex items-center justify-center gap-2 rounded-xl border border-dashed border-slate-700 bg-slate-950/60 py-2.5 px-3 text-xs font-semibold text-slate-200 cursor-pointer hover:border-cyan-500">
@@ -506,22 +578,84 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
               type="file"
               accept="image/*"
               className="hidden"
-              onChange={(e) => handleClosureUpload(e.target.files?.[0])}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                e.target.value = '';
+                handleClosureUpload(file);
+              }}
             />
           </label>
 
           {report.closureForensics && (
             <div className="space-y-2.5">
               {urls?.closure && (
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <div className="text-[10px] text-slate-400 mb-1">Original Evidence</div>
-                    <img src={urls.orig} alt="Before" className="w-full h-28 object-cover rounded-lg border border-slate-800" />
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[11px] text-slate-400">
+                    <span>
+                      Visual Pixel Delta:{' '}
+                      <strong className="text-cyan-300">
+                        {Math.round((report.closureForensics.visualChangeScore ?? 0) * 100)}%
+                      </strong>
+                    </span>
+                    <div className="flex rounded-lg bg-slate-950 p-0.5 border border-slate-800 text-[10px] font-bold">
+                      <button
+                        onClick={() => setCompareMode('slider')}
+                        className={`px-2 py-0.5 rounded ${compareMode === 'slider' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
+                      >
+                        Wipe Slider
+                      </button>
+                      <button
+                        onClick={() => setCompareMode('split')}
+                        className={`px-2 py-0.5 rounded ${compareMode === 'split' ? 'bg-cyan-500 text-slate-950' : 'text-slate-400'}`}
+                      >
+                        Side-by-Side
+                      </button>
+                    </div>
                   </div>
-                  <div>
-                    <div className="text-[10px] text-slate-400 mb-1">BMC Closure Photo</div>
-                    <img src={urls.closure} alt="Closure" className="w-full h-28 object-cover rounded-lg border border-slate-800" />
-                  </div>
+
+                  {compareMode === 'slider' ? (
+                    <div className="space-y-1.5">
+                      <div className="relative h-48 rounded-xl overflow-hidden border border-slate-800 bg-black select-none">
+                        <img src={urls.closure} alt="Closure" className="w-full h-full object-contain" />
+                        <div
+                          className="absolute inset-0 overflow-hidden"
+                          style={{ clipPath: `inset(0 ${100 - sliderPct}% 0 0)` }}
+                        >
+                          <img src={urls.orig} alt="Original" className="w-full h-full object-contain" />
+                        </div>
+                        <div
+                          className="absolute inset-y-0 w-0.5 bg-cyan-400 shadow"
+                          style={{ left: `${sliderPct}%` }}
+                        />
+                        <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded bg-black/70 text-[10px] text-white">
+                          Original
+                        </span>
+                        <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded bg-black/70 text-[10px] text-amber-300">
+                          Closure
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={5}
+                        max={95}
+                        value={sliderPct}
+                        onChange={(e) => setSliderPct(Number(e.target.value))}
+                        className="w-full accent-cyan-400"
+                        aria-label="Compare before and closure photo"
+                      />
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <div className="text-[10px] text-slate-400 mb-1">Original Evidence</div>
+                        <img src={urls.orig} alt="Before" className="w-full h-28 object-cover rounded-lg border border-slate-800" />
+                      </div>
+                      <div>
+                        <div className="text-[10px] text-slate-400 mb-1">BMC Closure Photo</div>
+                        <img src={urls.closure} alt="Closure" className="w-full h-28 object-cover rounded-lg border border-slate-800" />
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -567,17 +701,28 @@ export function ReportDetailModal({ reportId, onClose, onUpdated, onDeleted, onT
               <Archive className="w-4 h-4 text-cyan-400" /> Export Evidence ZIP
             </button>
             <button
-              onClick={onDeleted}
-              className="flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 hover:bg-red-950/50 text-red-400 font-semibold py-2.5 px-3 text-xs border border-red-900/50"
+              onClick={() => {
+                if (!confirmDelete) {
+                  setConfirmDelete(true);
+                  window.setTimeout(() => setConfirmDelete(false), 3500);
+                  return;
+                }
+                onDeleted();
+              }}
+              className={`flex items-center justify-center gap-1.5 rounded-xl font-semibold py-2.5 px-3 text-xs border ${
+                confirmDelete
+                  ? 'bg-red-600 text-white border-red-400'
+                  : 'bg-slate-900 hover:bg-red-950/50 text-red-400 border-red-900/50'
+              }`}
             >
-              <Trash2 className="w-4 h-4" /> Delete Record
+              <Trash2 className="w-4 h-4" /> {confirmDelete ? 'Confirm Delete?' : 'Delete Record'}
             </button>
           </div>
         </div>
 
         <div className="flex items-center gap-2 text-[11px] text-slate-500 justify-center pb-4">
           <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
-          All evidence & API keys stay encrypted locally on your device.
+          All evidence &amp; API keys stay strictly on your device.
         </div>
       </div>
     </div>

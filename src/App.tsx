@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { App as CapApp } from '@capacitor/app';
 import { Camera as CapCamera, CameraResultType, CameraSource } from '@capacitor/camera';
 import { Geolocation } from '@capacitor/geolocation';
 import {
@@ -20,14 +21,12 @@ import {
   Shield,
   Sparkles,
   Square,
+  WifiOff,
   Zap
 } from 'lucide-react';
-import { ReportDetailModal } from './components/ReportDetailModal';
-import { SettingsModal } from './components/SettingsModal';
-import { WardMapTab } from './components/WardMapTab';
 import { getMargCategory } from './data/margCategories';
 import { runAiTriage } from './lib/aiTriage';
-import { resolveJurisdiction } from './lib/geoRouter';
+import { findNearbyExistingReport, resolveJurisdiction } from './lib/geoRouter';
 import {
   analyzeImageInWorker,
   renderAnnotatedEvidenceImage,
@@ -51,6 +50,7 @@ import {
 import { autoResolveLandmark } from './lib/reverseGeocode';
 import { matchProbableRoadTenders } from './lib/tenderMatcher';
 import {
+  clearAllVaultData,
   DEFAULT_SETTINGS,
   deleteReport,
   getAllReports,
@@ -61,6 +61,14 @@ import {
   saveSettings
 } from './lib/vaultDb';
 import type { AppSettings, CivicReport, ImuBumpEvent } from './types';
+
+const WardMapTab = lazy(() => import('./components/WardMapTab').then((m) => ({ default: m.WardMapTab })));
+const ReportDetailModal = lazy(() =>
+  import('./components/ReportDetailModal').then((m) => ({ default: m.ReportDetailModal }))
+);
+const SettingsModal = lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
 
 function base64ToBlob(b64: string, mime = 'image/jpeg'): Blob {
   const clean = b64.includes(',') ? b64.split(',')[1] : b64;
@@ -79,7 +87,9 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
 
   const [gps, setGps] = useState<{ lat: number; lon: number; acc?: number } | null>(null);
+  const gpsRef = useRef<{ lat: number; lon: number; acc?: number } | null>(null);
   const [gpsBusy, setGpsBusy] = useState(false);
+  const [online, setOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
   const [voiceHint, setVoiceHint] = useState('');
   const [listening, setListening] = useState(false);
   const [processingStage, setProcessingStage] = useState<string | null>(null);
@@ -100,10 +110,12 @@ export default function App() {
 
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const reportsRef = useRef<CivicReport[]>([]);
+  reportsRef.current = reports;
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
-    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3600);
   }, []);
 
   const refreshData = useCallback(async () => {
@@ -126,6 +138,7 @@ export default function App() {
           lon: pos.coords.longitude,
           acc: pos.coords.accuracy
         };
+        gpsRef.current = next;
         setGps(next);
         return next;
       }
@@ -141,18 +154,24 @@ export default function App() {
           lon: pos.coords.longitude,
           acc: pos.coords.accuracy
         };
+        gpsRef.current = next;
         setGps(next);
         return next;
       }
       return null;
     } catch {
-      return gps;
+      return gpsRef.current;
     } finally {
       setGpsBusy(false);
     }
-  }, [gps]);
+  }, []);
 
   useEffect(() => {
+    const onOnline = () => setOnline(true);
+    const onOffline = () => setOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+
     (async () => {
       const insets = await getNativeSafeInsets();
       if (insets.topPx > 0) {
@@ -164,8 +183,17 @@ export default function App() {
       const s = await loadSettings();
       setSettings(s);
       await refreshData();
+      if (isNativeAndroid()) {
+        const st = await getNativeDriveStatus();
+        if (st) setDriveStatus(st);
+      }
       refreshGps();
     })();
+
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
   }, [refreshData, refreshGps]);
 
   const currentJurisdiction = useMemo(() => {
@@ -181,7 +209,7 @@ export default function App() {
       imuPeakG?: number | null;
       noteOverride?: string;
       openAfter?: boolean;
-    }): Promise<CivicReport> => {
+    }): Promise<CivicReport | null> => {
       const { blob, source, overrideLat, overrideLon, imuPeakG, noteOverride, openAfter = true } = params;
       try {
         setProcessingStage('1/4 Extracting EXIF GPS & running YOLO26n Edge AI...');
@@ -197,7 +225,7 @@ export default function App() {
                 workerRes.quality.exifLat != null &&
                 workerRes.quality.exifLon != null
               ? { lat: workerRes.quality.exifLat, lon: workerRes.quality.exifLon, acc: 12 }
-              : gps ?? (await refreshGps());
+              : gpsRef.current ?? (await refreshGps());
 
         const lat = liveGps?.lat ?? null;
         const lon = liveGps?.lon ?? null;
@@ -220,6 +248,7 @@ export default function App() {
           settings
         });
 
+        const nearbyDup = findNearbyExistingReport(reportsRef.current, lat, lon, triage.categoryId, 15, 72);
         const tenders = matchProbableRoadTenders(ward.wardCode, landmark, triage.categoryId);
         const cat = getMargCategory(triage.categoryId);
         const nowIso = new Date().toISOString();
@@ -288,32 +317,56 @@ export default function App() {
         await refreshData();
         setVoiceHint('');
         if (openAfter) setSelectedId(report.id);
-        showToast(`Ready to fire in 1 tap! (${triage.boxes.length} YOLO boxes · Ward ${ward.geoCode})`);
+
+        if (nearbyDup) {
+          showToast(`Saved! Note: similar open ticket exists within 15m (Ward ${ward.geoCode}).`);
+        } else {
+          showToast(`Ready to fire in 1 tap! (${triage.boxes.length} YOLO boxes · Ward ${ward.geoCode})`);
+        }
         return report;
+      } catch (err) {
+        showToast(err instanceof Error ? `Analysis failed: ${err.message}` : 'Could not analyze image.');
+        return null;
       } finally {
         setProcessingStage(null);
       }
     },
-    [gps, refreshData, refreshGps, settings, showToast, voiceHint]
+    [refreshData, refreshGps, settings, showToast, voiceHint]
   );
 
-  // Consume media shared directly from WhatsApp / Gallery / Dashcam apps on Android
+  const drainSharedMediaQueue = useCallback(async () => {
+    if (!isNativeAndroid()) return;
+    const items = await consumePendingSharedMedia();
+    if (items.length === 0) return;
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      if (item.mimeType.startsWith('image/')) {
+        const blob = base64ToBlob(item.base64Data, item.mimeType);
+        await processEvidenceBlob({
+          blob,
+          source: 'video_import',
+          noteOverride: `Shared via Android (${item.name})`,
+          openAfter: i === items.length - 1
+        });
+      }
+    }
+  }, [processEvidenceBlob]);
+
+  // Drain Android Share intake on startup AND whenever resuming from background
   useEffect(() => {
     if (!isNativeAndroid()) return;
-    consumePendingSharedMedia().then(async (items) => {
-      if (items.length === 0) return;
-      for (const item of items) {
-        if (item.mimeType.startsWith('image/')) {
-          const blob = base64ToBlob(item.base64Data, item.mimeType);
-          await processEvidenceBlob({
-            blob,
-            source: 'video_import',
-            noteOverride: `Shared via Android (${item.name})`
-          });
-        }
-      }
+    drainSharedMediaQueue();
+    const subPromise = CapApp.addListener('appStateChange', ({ isActive }) => {
+      if (!isActive) return;
+      drainSharedMediaQueue();
+      getNativeDriveStatus().then((st) => {
+        if (st) setDriveStatus(st);
+      });
     });
-  }, [processEvidenceBlob]);
+    return () => {
+      subPromise.then((h) => h.remove()).catch(() => undefined);
+    };
+  }, [drainSharedMediaQueue]);
 
   async function handleOneTapCamera() {
     try {
@@ -437,7 +490,6 @@ export default function App() {
     rec.start();
   }
 
-  // Poll Native Drive Mode & IMU Telemetry while on Drive tab
   useEffect(() => {
     if (!isNativeAndroid() || (!driveStatus.running && !imuActive)) return;
     const timer = window.setInterval(async () => {
@@ -453,7 +505,6 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [driveStatus.running, imuActive, refreshData, showToast]);
 
-  // Web Accelerometer Demo fallback when running in browser preview
   useEffect(() => {
     if (isNativeAndroid() || !imuActive) return;
     const onMotion = (ev: DeviceMotionEvent) => {
@@ -465,30 +516,34 @@ export default function App() {
           timestampMs: Date.now(),
           peakG: Math.round(az * 100) / 100,
           jerkGPerSec: Math.round(az * 12) / 10,
-          lat: gps?.lat,
-          lon: gps?.lon
+          lat: gpsRef.current?.lat,
+          lon: gpsRef.current?.lon
         };
         saveImuEvent(bump).then(refreshData);
       }
     };
     window.addEventListener('devicemotion', onMotion);
     return () => window.removeEventListener('devicemotion', onMotion);
-  }, [gps, imuActive, refreshData, settings.imuThresholdG]);
+  }, [imuActive, refreshData, settings.imuThresholdG]);
 
   async function toggleDriveMode() {
-    if (driveStatus.running) {
-      const st = await stopNativeDriveMode();
+    try {
+      if (driveStatus.running) {
+        const st = await stopNativeDriveMode();
+        setDriveStatus(st);
+        showToast('Drive Mode stopped. Tap AI-Triage Batch to process frames!');
+        return;
+      }
+      const st = await startNativeDriveMode({
+        spacingMeters: 6,
+        imuTriggerEnabled: settings.enableImuBumpAssist,
+        imuThresholdG: settings.imuThresholdG
+      });
       setDriveStatus(st);
-      showToast('Drive Mode stopped. Tap Import Batch to triage frames!');
-      return;
+      showToast('Background Drive Mode + IMU active!');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Drive Mode permissions required.');
     }
-    const st = await startNativeDriveMode({
-      spacingMeters: 6,
-      imuTriggerEnabled: settings.enableImuBumpAssist,
-      imuThresholdG: settings.imuThresholdG
-    });
-    setDriveStatus(st);
-    showToast('Background Drive Mode + IMU active!');
   }
 
   async function handleImportDriveBatch() {
@@ -521,6 +576,11 @@ export default function App() {
     setImuActive(true);
     showToast(`IMU Bump Radar active (> ${settings.imuThresholdG.toFixed(2)}G)`);
   }
+
+  const queuedOfflineCount = useMemo(
+    () => reports.filter((r) => r.status === 'queued_offline').length,
+    [reports]
+  );
 
   const filteredReports = useMemo(() => {
     const now = Date.now();
@@ -568,6 +628,26 @@ export default function App() {
 
       {/* Main Content */}
       <main className="flex-1 overflow-y-auto px-4 py-4 pb-28 space-y-4">
+        {!online && (
+          <div className="rounded-xl bg-amber-950/60 border border-amber-700/50 px-3 py-2 flex items-center gap-2 text-xs text-amber-200">
+            <WifiOff className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>Offline Mode — YOLO26n &amp; 24-Ward GeoJSON stay 100% active.</span>
+          </div>
+        )}
+
+        {online && queuedOfflineCount > 0 && (
+          <button
+            onClick={() => {
+              const first = reports.find((r) => r.status === 'queued_offline');
+              if (first) setSelectedId(first.id);
+            }}
+            className="w-full rounded-xl bg-cyan-950/60 border border-cyan-600/40 px-3 py-2 flex items-center justify-between text-xs text-cyan-200"
+          >
+            <span>{queuedOfflineCount} offline report(s) queued — tap to dispatch now</span>
+            <span className="font-bold text-cyan-300">Open →</span>
+          </button>
+        )}
+
         {processingStage && (
           <div className="rounded-2xl bg-cyan-950/70 border border-cyan-500/40 p-3.5 flex items-center gap-3 animate-pulse">
             <Sparkles className="w-5 h-5 text-cyan-400 shrink-0" />
@@ -912,7 +992,13 @@ export default function App() {
         )}
 
         {tab === 'map' && (
-          <WardMapTab reports={reports} onSelectReport={(id) => setSelectedId(id)} />
+          <Suspense fallback={<div className="p-8 text-center text-xs text-slate-400">Loading 24-Ward Map...</div>}>
+            <WardMapTab
+              reports={reports}
+              onSelectReport={(id) => setSelectedId(id)}
+              onToast={showToast}
+            />
+          </Suspense>
         )}
       </main>
 
@@ -951,31 +1037,40 @@ export default function App() {
 
       {/* Detail & Forensics Modal */}
       {selectedId && (
-        <ReportDetailModal
-          reportId={selectedId}
-          onClose={() => setSelectedId(null)}
-          onUpdated={refreshData}
-          onDeleted={async () => {
-            await deleteReport(selectedId);
-            setSelectedId(null);
-            await refreshData();
-            showToast('Record deleted from vault.');
-          }}
-          onToast={showToast}
-        />
+        <Suspense fallback={null}>
+          <ReportDetailModal
+            reportId={selectedId}
+            onClose={() => setSelectedId(null)}
+            onUpdated={refreshData}
+            onDeleted={async () => {
+              await deleteReport(selectedId);
+              setSelectedId(null);
+              await refreshData();
+              showToast('Record deleted from vault.');
+            }}
+            onToast={showToast}
+          />
+        </Suspense>
       )}
 
       {/* Settings Modal */}
       {showSettings && (
-        <SettingsModal
-          settings={settings}
-          onSave={async (next) => {
-            setSettings(next);
-            await saveSettings(next);
-            showToast('Settings saved locally.');
-          }}
-          onClose={() => setShowSettings(false)}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            settings={settings}
+            onSave={async (next) => {
+              setSettings(next);
+              await saveSettings(next);
+              showToast('Settings saved locally.');
+            }}
+            onWipeVault={async () => {
+              await clearAllVaultData();
+              await refreshData();
+              showToast('All local reports and IMU logs cleared.');
+            }}
+            onClose={() => setShowSettings(false)}
+          />
+        </Suspense>
       )}
     </div>
   );

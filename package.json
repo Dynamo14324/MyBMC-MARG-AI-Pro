@@ -1,6 +1,6 @@
 {
   "name": "mybmc-marg-ai-pro",
-  "version": "4.0.0",
+  "version": "4.1.0",
   "private": true,
   "type": "module",
   "description": "AI-first zero-friction civic evidence, background Drive Mode, IMU bump detection, YOLO26 + Gemini triage, 24-ward GeoJSON routing & closure-forensics Android app for Mumbai (BMC MARG) and Maharashtra.",

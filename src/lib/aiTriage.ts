@@ -20,6 +20,43 @@ export interface TriageResult {
 }
 
 const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
+const API_TIMEOUT_MS = 18000;
+
+/**
+ * Downscales oversized 12MP-48MP camera JPEGs whole-frame (preserving 100% FOV)
+ * so VLM triage completes in ~1-2s instead of stalling on mobile data.
+ */
+async function prepareBoundedVlmPayload(blob: Blob): Promise<{ base64: string; mimeType: string }> {
+  try {
+    if (typeof createImageBitmap === 'function' && typeof document !== 'undefined') {
+      const bmp = await createImageBitmap(blob);
+      try {
+        const maxDim = 1280;
+        const longest = Math.max(bmp.width, bmp.height);
+        if (longest > maxDim || blob.size > 450_000) {
+          const scale = Math.min(1, maxDim / longest);
+          const w = Math.max(1, Math.round(bmp.width * scale));
+          const h = Math.max(1, Math.round(bmp.height * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          canvas.getContext('2d')!.drawImage(bmp, 0, 0, w, h);
+          const scaledBlob = await new Promise<Blob | null>((res) =>
+            canvas.toBlob((b) => res(b), 'image/jpeg', 0.82)
+          );
+          if (scaledBlob) {
+            return { base64: await blobToBase64(scaledBlob), mimeType: 'image/jpeg' };
+          }
+        }
+      } finally {
+        bmp.close();
+      }
+    }
+  } catch {
+    // Fall through to direct encode
+  }
+  return { base64: await blobToBase64(blob), mimeType: blob.type || 'image/jpeg' };
+}
 
 async function blobToBase64(blob: Blob): Promise<string> {
   const buf = await blob.arrayBuffer();
@@ -30,6 +67,16 @@ async function blobToBase64(blob: Blob): Promise<string> {
     binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
   }
   return btoa(binary);
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = API_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export function inferCategoryFromTextAndBoxes(
@@ -147,7 +194,18 @@ export async function runAiTriage(params: {
     imuPeakG: params.imuPeakG
   });
 
-  if (params.settings.aiProvider === 'offline_yolo_only') {
+  if (params.settings.aiProvider === 'offline_yolo_only' || !navigator.onLine) {
+    return offlineFallback;
+  }
+
+  const tryGemini =
+    (params.settings.aiProvider === 'gemini_byo' || params.settings.aiProvider === 'hybrid_auto') &&
+    Boolean(params.settings.geminiApiKey.trim() || params.settings.proxyUrl.trim());
+  const tryOpenAi =
+    (params.settings.aiProvider === 'openai_compatible' || params.settings.aiProvider === 'hybrid_auto') &&
+    Boolean(params.settings.openaiApiKey.trim());
+
+  if (!tryGemini && !tryOpenAi) {
     return offlineFallback;
   }
 
@@ -163,14 +221,10 @@ export async function runAiTriage(params: {
     'Write a crisp, factual English complaint citing the 48-hour Bombay High Court pothole mandate (if road/manhole) and requesting geo-tagged photo proof before closure, plus a concise Marathi summary.'
   ].join('\n');
 
-  // Try Gemini if selected or hybrid
-  const tryGemini =
-    (params.settings.aiProvider === 'gemini_byo' || params.settings.aiProvider === 'hybrid_auto') &&
-    Boolean(params.settings.geminiApiKey.trim() || params.settings.proxyUrl.trim());
+  const payload = await prepareBoundedVlmPayload(params.imageBlob);
 
   if (tryGemini) {
     try {
-      const b64 = await blobToBase64(params.imageBlob);
       const model = params.settings.geminiModel || 'gemini-3.5-flash-lite';
       const endpoint = params.settings.proxyUrl.trim()
         ? params.settings.proxyUrl.trim()
@@ -182,7 +236,7 @@ export async function runAiTriage(params: {
             role: 'user',
             parts: [
               { text: systemPrompt },
-              { inlineData: { mimeType: params.imageBlob.type || 'image/jpeg', data: b64 } }
+              { inlineData: { mimeType: payload.mimeType, data: payload.base64 } }
             ]
           }
         ],
@@ -218,7 +272,7 @@ export async function runAiTriage(params: {
         }
       };
 
-      const res = await fetch(endpoint, {
+      const res = await fetchWithTimeout(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
@@ -269,17 +323,11 @@ export async function runAiTriage(params: {
     }
   }
 
-  // Try OpenAI-compatible vision endpoint if configured
-  const tryOpenAi =
-    (params.settings.aiProvider === 'openai_compatible' || params.settings.aiProvider === 'hybrid_auto') &&
-    Boolean(params.settings.openaiApiKey.trim());
-
   if (tryOpenAi) {
     try {
-      const b64 = await blobToBase64(params.imageBlob);
       const base = (params.settings.openaiBaseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
       const model = params.settings.openaiModel || 'gpt-5-mini';
-      const res = await fetch(`${base}/chat/completions`, {
+      const res = await fetchWithTimeout(`${base}/chat/completions`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -301,7 +349,7 @@ export async function runAiTriage(params: {
                 { type: 'text', text: 'Classify this full-frame civic road/waste/drainage photo.' },
                 {
                   type: 'image_url',
-                  image_url: { url: `data:${params.imageBlob.type || 'image/jpeg'};base64,${b64}` }
+                  image_url: { url: `data:${payload.mimeType};base64,${payload.base64}` }
                 }
               ]
             }

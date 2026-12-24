@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
+import type { CivicReport } from '../../types';
 import { BMC_WARDS } from '../../data/bmcWardsMeta';
 import { MARG_CATEGORIES } from '../../data/margCategories';
 import { buildOfflineDraft, inferCategoryFromTextAndBoxes } from '../aiTriage';
 import { buildDisputeAndRtiText } from '../evidencePack';
-import { resolveJurisdiction } from '../geoRouter';
+import { findNearbyExistingReport, resolveJurisdiction } from '../geoRouter';
 import { matchProbableRoadTenders } from '../tenderMatcher';
 
 describe('24 BMC Ward & 227 Prabhag GeoJSON Router', () => {
@@ -127,5 +128,72 @@ describe('Road Tender Matcher & RTI/Dispute Generator', () => {
     expect(reopenDraft).toContain('MARG-2026-999');
     expect(reopenDraft).toContain('ac.ke@mcgm.gov.in');
     expect(rtiDraft).toContain('RIGHT TO INFORMATION ACT, 2005');
+  });
+});
+
+describe('Duplicate Proximity Check & Polygon-to-Draft Consistency', () => {
+  const sampleReport = (overrides: Partial<CivicReport>): CivicReport => ({
+    id: 'dup-1',
+    createdAtIso: new Date().toISOString(),
+    updatedAtIso: new Date().toISOString(),
+    capturedAtIso: new Date().toISOString(),
+    captureSource: 'camera',
+    lat: 19.118,
+    lon: 72.868,
+    landmark: 'MIDC Cross Rd',
+    userNotes: '',
+    categoryId: 'RD_POTHOLE',
+    issueType: 'Roads — Pothole / Bad Road Surface',
+    margLabel: 'Roads — Pothole / Bad Road Surface',
+    department: 'Roads & Traffic',
+    slaHours: 48,
+    slaDeadlineIso: new Date(Date.now() + 48 * 3600 * 1000).toISOString(),
+    wardCode: 'KE',
+    wardResolution: resolveJurisdiction(19.118, 72.868),
+    boxes: [],
+    confidence: 0.75,
+    severity: 'high',
+    severityNote: 'Deep road depression',
+    twoDLimitNote: '2D photo heuristic',
+    privacyBlurred: true,
+    title: 'Pothole near MIDC Cross Rd',
+    draftReportEn: 'Draft EN',
+    modelUsed: 'yolo26n-onnx-offline',
+    originalSha256: 'hash123',
+    quality: { blurVariance: 120, meanLuma: 125, glareRatio: 0.02, hasExifGps: true, warnings: [], score: 92 },
+    tenderMatches: [],
+    status: 'submitted',
+    submittedChannels: ['email'],
+    ...overrides
+  });
+
+  it('matches active reports within 15m of the same category', () => {
+    const existing = sampleReport({ id: 'near-1', lat: 19.11805, lon: 72.86804, categoryId: 'RD_POTHOLE' });
+    const found = findNearbyExistingReport([existing], 19.118, 72.868, 'RD_POTHOLE');
+    expect(found?.id).toBe('near-1');
+  });
+
+  it('ignores reports beyond 15m, of different categories, or verified_resolved', () => {
+    const far = sampleReport({ id: 'far-1', lat: 19.1185, lon: 72.8685, categoryId: 'RD_POTHOLE' });
+    const diffCat = sampleReport({ id: 'cat-1', lat: 19.11801, lon: 72.86801, categoryId: 'SWM_GARBAGE' });
+    const resolved = sampleReport({ id: 'res-1', lat: 19.11801, lon: 72.86801, status: 'verified_resolved' });
+    expect(findNearbyExistingReport([far, diffCat, resolved], 19.118, 72.868, 'RD_POTHOLE')).toBeNull();
+  });
+
+  it('keeps Ward polygon routing consistent with regenerated bilingual offline drafts', () => {
+    const ward = resolveJurisdiction(18.9255, 72.8315);
+    const draft = buildOfflineDraft({
+      categoryId: 'RD_POTHOLE',
+      ward,
+      landmark: 'Regal Circle, Colaba',
+      gpsText: '18.925500, 72.831500',
+      userNotes: 'Deep crater outside museum gate',
+      yoloBoxes: [],
+      imuPeakG: null
+    });
+    expect(ward.wardCode).toBe('A');
+    expect(draft.slaHours).toBe(48);
+    expect(draft.draftReportEn).toContain('Ward A');
+    expect(draft.draftReportMr).toContain('Ward A');
   });
 });

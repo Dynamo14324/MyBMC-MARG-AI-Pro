@@ -3,9 +3,10 @@ import bmcPrabhagsRaw from '../data/bmcPrabhagsGeo.json';
 import mhAuthoritiesRaw from '../data/maharashtraAuthorities.json';
 import { BMC_WARDS, getWardByCode } from '../data/bmcWardsMeta';
 import { MUMBAI_SPECIAL_CORRIDORS, type RoadCorridor } from '../data/mumbaiCorridors';
-import type { WardResolution } from '../types';
+import type { CivicReport, WardResolution } from '../types';
 
 type LonLat = [number, number];
+type BBox = [number, number, number, number]; // [minLon, minLat, maxLon, maxLat]
 
 interface GeoFeature {
   type: 'Feature';
@@ -16,6 +17,11 @@ interface GeoFeature {
   };
 }
 
+interface IndexedFeature {
+  feature: GeoFeature;
+  bbox: BBox;
+}
+
 interface GeoCollection {
   type: 'FeatureCollection';
   features: GeoFeature[];
@@ -23,6 +29,42 @@ interface GeoCollection {
 
 const wardsGeo = bmcWardsRaw as unknown as GeoCollection;
 const prabhagsGeo = bmcPrabhagsRaw as unknown as GeoCollection;
+
+function computeBBox(geom: GeoFeature['geometry']): BBox {
+  let minLon = Infinity;
+  let minLat = Infinity;
+  let maxLon = -Infinity;
+  let maxLat = -Infinity;
+
+  const scanRing = (ring: LonLat[]) => {
+    for (let i = 0; i < ring.length; i++) {
+      const [lon, lat] = ring[i];
+      if (lon < minLon) minLon = lon;
+      if (lon > maxLon) maxLon = lon;
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+    }
+  };
+
+  if (geom.type === 'Polygon') {
+    for (const r of geom.coordinates as LonLat[][]) scanRing(r);
+  } else if (geom.type === 'MultiPolygon') {
+    for (const p of geom.coordinates as LonLat[][][]) {
+      for (const r of p) scanRing(r);
+    }
+  }
+  return [minLon, minLat, maxLon, maxLat];
+}
+
+const indexedWards: IndexedFeature[] = wardsGeo.features.map((feature) => ({
+  feature,
+  bbox: computeBBox(feature.geometry)
+}));
+
+const indexedPrabhags: IndexedFeature[] = prabhagsGeo.features.map((feature) => ({
+  feature,
+  bbox: computeBBox(feature.geometry)
+}));
 
 export interface MhAuthority {
   id: string;
@@ -57,7 +99,6 @@ function pointToSegmentDistanceMeters(
   a: [number, number],
   b: [number, number]
 ): number {
-  // Equirectangular local projection around Mumbai (~19N)
   const cosLat = Math.cos((lat * Math.PI) / 180);
   const mPerDegLat = 111132.95;
   const mPerDegLon = 111319.9 * cosLat;
@@ -88,7 +129,11 @@ function pointInRing(lon: number, lat: number, ring: LonLat[]): boolean {
   return inside;
 }
 
-function pointInGeometry(lon: number, lat: number, geom: GeoFeature['geometry']): boolean {
+function pointInIndexedFeature(lon: number, lat: number, item: IndexedFeature): boolean {
+  const [minLon, minLat, maxLon, maxLat] = item.bbox;
+  if (lon < minLon || lon > maxLon || lat < minLat || lat > maxLat) return false;
+  const geom = item.feature.geometry;
+
   if (geom.type === 'Polygon') {
     const rings = geom.coordinates as LonLat[][];
     if (!rings.length || !pointInRing(lon, lat, rings[0])) return false;
@@ -147,20 +192,41 @@ export function isInsideMumbaiBoundingBox(lat: number, lon: number): boolean {
   return lat >= 18.88 && lat <= 19.30 && lon >= 72.76 && lon <= 72.99;
 }
 
+export function findNearbyExistingReport(
+  reports: CivicReport[],
+  lat: number | null | undefined,
+  lon: number | null | undefined,
+  categoryId: string,
+  radiusMeters = 15,
+  windowHours = 72
+): CivicReport | null {
+  if (lat == null || lon == null || !Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  const cutoff = Date.now() - windowHours * 3600 * 1000;
+  for (const r of reports) {
+    if (r.status === 'verified_resolved') continue;
+    if (r.categoryId !== categoryId) continue;
+    if (r.lat == null || r.lon == null) continue;
+    if (new Date(r.createdAtIso).getTime() < cutoff) continue;
+    if (haversineMeters(lat, lon, r.lat, r.lon) <= radiusMeters) {
+      return r;
+    }
+  }
+  return null;
+}
+
 export function resolveJurisdiction(
   lat: number | null | undefined,
   lon: number | null | undefined,
   manualWardCode?: string,
   hintText?: string
 ): WardResolution {
-  // 1. Exact Polygon Point-in-Polygon across all 24 BMC Wards & 227 Electoral Prabhags
   if (lat != null && lon != null && Number.isFinite(lat) && Number.isFinite(lon)) {
     let matchedWardCode: string | null = null;
     let method: WardResolution['resolutionMethod'] = 'centroid_fallback';
 
-    for (const feature of wardsGeo.features) {
-      if (pointInGeometry(lon, lat, feature.geometry)) {
-        matchedWardCode = String(feature.properties.code ?? '');
+    for (const item of indexedWards) {
+      if (pointInIndexedFeature(lon, lat, item)) {
+        matchedWardCode = String(item.feature.properties.code ?? '');
         method = 'polygon_exact';
         break;
       }
@@ -169,12 +235,12 @@ export function resolveJurisdiction(
     let prabhagNumber: number | undefined;
     let prabhagAreas: string | undefined;
     let prabhagWard: string | undefined;
-    for (const pFeature of prabhagsGeo.features) {
-      if (pointInGeometry(lon, lat, pFeature.geometry)) {
-        const rawNum = Number(pFeature.properties.prabhag);
+    for (const pItem of indexedPrabhags) {
+      if (pointInIndexedFeature(lon, lat, pItem)) {
+        const rawNum = Number(pItem.feature.properties.prabhag);
         if (Number.isFinite(rawNum) && rawNum > 0) prabhagNumber = rawNum;
-        prabhagAreas = String(pFeature.properties.areas || '').trim() || undefined;
-        prabhagWard = String(pFeature.properties.ward || '').trim() || undefined;
+        prabhagAreas = String(pItem.feature.properties.areas || '').trim() || undefined;
+        prabhagWard = String(pItem.feature.properties.ward || '').trim() || undefined;
         break;
       }
     }
@@ -184,7 +250,6 @@ export function resolveJurisdiction(
       method = 'polygon_exact';
     }
 
-    // Inside Greater Mumbai if polygon matched or inside Mumbai bounds
     if (matchedWardCode || isInsideMumbaiBoundingBox(lat, lon)) {
       let ward = matchedWardCode ? getWardByCode(matchedWardCode) : null;
       if (!ward) {
@@ -243,7 +308,6 @@ export function resolveJurisdiction(
       };
     }
 
-    // Outside Mumbai — check Maharashtra ULB by hint text or bounding MMR region
     const mhFallback = hintText ? findMaharashtraAuthorityByText(hintText) : null;
     if (mhFallback) {
       const fallbackWard = getWardByCode(manualWardCode || 'KE');
@@ -266,7 +330,6 @@ export function resolveJurisdiction(
       };
     }
 
-    // Rough MMR coordinates (Thane / Navi Mumbai / Vasai-Virar / Mira-Bhayandar)
     const mmrFallbackId =
       lat > 19.32 && lon < 72.90
         ? 'mh-vvcmc'
@@ -299,7 +362,6 @@ export function resolveJurisdiction(
     }
   }
 
-  // Manual ward fallback
   const ward = getWardByCode(manualWardCode || 'KE');
   return {
     wardCode: ward.code,

@@ -130,6 +130,12 @@ class CivicDispatchPlugin : Plugin() {
 
     private fun writeCacheFileUri(bytes: ByteArray, fileName: String): Uri {
         val dir = File(context.cacheDir, "evidence").apply { mkdirs() }
+        val cutoffMs = System.currentTimeMillis() - 86_400_000L
+        dir.listFiles()?.forEach { f ->
+            if (f.isFile && f.lastModified() < cutoffMs) {
+                f.delete()
+            }
+        }
         val safeName = fileName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
         val file = File(dir, safeName)
         file.writeBytes(bytes)

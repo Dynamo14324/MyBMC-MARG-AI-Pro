@@ -166,11 +166,16 @@ class DriveModeService : LifecycleService(), SensorEventListener {
     @SuppressLint("MissingPermission")
     private fun startSession() {
         if (running) return
+        if (frameQueue.isEmpty()) {
+            java.io.File(cacheDir, "drive_frames").listFiles()?.forEach { it.delete() }
+        }
         running = true
         sessionId = "drv-${System.currentTimeMillis()}"
         capturedCount.set(0)
         skippedQualityCount.set(0)
         lastError = null
+        lastImuTriggerMs = 0L
+        imuTriggeredPending.set(false)
 
         val notif = buildNotification("Monitoring road every ${spacingMeters.toInt()}m + IMU bumps")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -216,6 +221,9 @@ class DriveModeService : LifecycleService(), SensorEventListener {
         sensorManager?.registerListener(this, acc, SensorManager.SENSOR_DELAY_GAME)
     }
 
+    @Volatile
+    private var lastImuTriggerMs = 0L
+
     override fun onSensorChanged(event: SensorEvent?) {
         if (!running || event?.sensor?.type != Sensor.TYPE_LINEAR_ACCELERATION) return
         val ax = event.values[0]
@@ -225,8 +233,14 @@ class DriveModeService : LifecycleService(), SensorEventListener {
         val verticalG = abs(az) / 9.81
         val peak = max(magG, verticalG)
         if (peak >= imuThresholdG) {
-            pendingImuPeakG = peak
-            imuTriggeredPending.set(true)
+            val now = System.currentTimeMillis()
+            val loc = latestLocation
+            val movingOrUnknown = loc == null || !loc.hasSpeed() || loc.speed >= 0.8f
+            if (movingOrUnknown && now - lastImuTriggerMs >= 2500L) {
+                lastImuTriggerMs = now
+                pendingImuPeakG = peak
+                imuTriggeredPending.set(true)
+            }
         }
     }
 
@@ -257,6 +271,7 @@ class DriveModeService : LifecycleService(), SensorEventListener {
             if (!running) return
             val now = System.currentTimeMillis()
             val loc = latestLocation ?: return
+            if (now - loc.time > 15_000L || (loc.hasAccuracy() && loc.accuracy > 50f)) return
             val imuHit = imuTriggeredPending.getAndSet(false)
             val prevLoc = lastCaptureLocation
 
@@ -266,7 +281,8 @@ class DriveModeService : LifecycleService(), SensorEventListener {
 
             if (!imuHit && (!movingEnough || !timeElapsedOk)) return
             if (frameQueue.size >= 30) {
-                frameQueue.poll()
+                val evicted = frameQueue.poll()
+                evicted?.let { java.io.File(it.filePath).delete() }
             }
 
             val jpegBytes = imageProxyToBoundedJpeg(image) ?: return

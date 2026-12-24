@@ -48,6 +48,43 @@ class VideoImportPlugin : Plugin() {
             for (uri in uris.take(5)) {
                 try {
                     val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+                    val baseName = queryDisplayName(context, uri)
+                    if (mime.startsWith("video/")) {
+                        val retriever = MediaMetadataRetriever()
+                        try {
+                            retriever.setDataSource(context, uri)
+                            val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 5000L
+                            val maxFrames = 4
+                            val step = maxOf(2000L, durMs / maxFrames)
+                            var tMs = 500L
+                            var count = 0
+                            while (tMs < durMs && count < maxFrames) {
+                                val bmp = retriever.getFrameAtTime(tMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                if (bmp != null) {
+                                    val scaled = scaleBitmapMax(bmp, 1280)
+                                    val out = ByteArrayOutputStream()
+                                    scaled.compress(Bitmap.CompressFormat.JPEG, 84, out)
+                                    if (scaled !== bmp) scaled.recycle()
+                                    bmp.recycle()
+                                    pendingQueue.add(
+                                        PendingSharedItem(
+                                            mimeType = "image/jpeg",
+                                            base64Data = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP),
+                                            name = "${baseName}_f${count + 1}.jpg"
+                                        )
+                                    )
+                                    count++
+                                }
+                                tMs += step
+                            }
+                        } finally {
+                            try {
+                                retriever.release()
+                            } catch (_: Exception) {
+                            }
+                        }
+                        continue
+                    }
                     if (!mime.startsWith("image/")) continue
                     val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: continue
                     if (bytes.size > 12_000_000) continue
@@ -55,7 +92,7 @@ class VideoImportPlugin : Plugin() {
                         PendingSharedItem(
                             mimeType = mime,
                             base64Data = Base64.encodeToString(bytes, Base64.NO_WRAP),
-                            name = queryDisplayName(context, uri)
+                            name = baseName
                         )
                     )
                 } catch (_: Exception) {
@@ -68,6 +105,18 @@ class VideoImportPlugin : Plugin() {
                 if (c.moveToFirst()) return c.getString(0) ?: "shared_media"
             }
             return "shared_media"
+        }
+
+        private fun scaleBitmapMax(src: Bitmap, maxDim: Int): Bitmap {
+            val longest = maxOf(src.width, src.height)
+            if (longest <= maxDim) return src
+            val ratio = maxDim.toFloat() / longest.toFloat()
+            return Bitmap.createScaledBitmap(
+                src,
+                maxOf(1, (src.width * ratio).toInt()),
+                maxOf(1, (src.height * ratio).toInt()),
+                true
+            )
         }
     }
 
@@ -123,7 +172,7 @@ class VideoImportPlugin : Plugin() {
                         val scaled = scaleBitmapMax(bmp, 1280)
                         val out = ByteArrayOutputStream()
                         scaled.compress(Bitmap.CompressFormat.JPEG, 84, out)
-                        if (scaled !== bmp) bmp.recycle()
+                        if (scaled !== bmp) scaled.recycle()
                         bmp.recycle()
                         frames.put(
                             JSObject()
@@ -145,17 +194,5 @@ class VideoImportPlugin : Plugin() {
                 retriever.release()
             }
         }
-    }
-
-    private fun scaleBitmapMax(src: Bitmap, maxDim: Int): Bitmap {
-        val longest = maxOf(src.width, src.height)
-        if (longest <= maxDim) return src
-        val ratio = maxDim.toFloat() / longest.toFloat()
-        return Bitmap.createScaledBitmap(
-            src,
-            maxOf(1, (src.width * ratio).toInt()),
-            maxOf(1, (src.height * ratio).toInt()),
-            true
-        )
     }
 }
